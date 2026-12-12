@@ -1,9 +1,22 @@
 # k-cloud-sandbox
 
-**规划中 · Planned** · K0999 · P3 · [MIT](LICENSE)
+K0999 · 隔离进程接口 · **实验性实现** · [MIT](LICENSE) · [生态目录](https://github.com/kense-labs/kense/tree/main/ecosystem)
 
-K 语言的隔离进程接口库，属于「开发与运维 / 云平台与编排」。当前提供设计和验收计划，尚无可导入实现或已通过的测试。
+纯 K 通过已连接的可信 CRI v1 gRPC 端点请求 Linux Pod 沙箱。限小写标签形式名称、UID、ID，默认运行时，固定日志目录规则。每次消费一条连接，首次只记录返回 ID，重放按 ID 和完整元数据确认就绪，清理分停止和删除两步。失败保留上次观测值，超时或无效应答须外部对账，不可据旧值断言当前状态。未连接真实 containerd、运行容器、验证内核隔离、处理并发或自动查找丢失的 ID。
 
-[独立设计](DESIGN.md) · [接口规划](API.md) · [验收用例](ACCEPTANCE.md) · [同领域清单](https://github.com/kense-labs/kense/tree/main/ecosystem/tracks/cloud.md) · [生态主仓库](https://github.com/kense-labs/kense/tree/main/ecosystem)
+## 使用与验证
 
-This is a proposed K library. No runtime or release is available yet.
+在消费项目运行 `k add kense-labs/k-cloud-sandbox` 和 `k lock`，然后在源码中使用 `import cloud_sandbox;`。
+
+[实现](cloud_sandbox.k) · [端到端示例](tests/e2e.k) · [验证记录与反例](verification/README.md)
+
+~~~sh
+k install --locked --offline
+k test --locked --offline
+k verify
+k build --locked --offline
+~~~
+
+四种 ID、五种状态编码、四种元数据与三种先前状态组合，含缺省 READY、重复字段、跨 UID 和 attempt 错配。独立 HTTP/2 回环另测请求路径、拒绝、超时、状态查询、停止和删除失败重试。未枚举分片或运行时故障。
+
+[设计](DESIGN.md)、[接口草案](API.md)和[验收规划](ACCEPTANCE.md)保留立项时的约定。已验证边界以当前证据为准。
