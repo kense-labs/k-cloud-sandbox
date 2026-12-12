@@ -1,19 +1,19 @@
 # 有限域契约验证
 
-- 实现提交 `36ace5b41ab98c00366ff41f869176ea0d7cb7a7`，工具 `k v0.4.1-65-gaa152f5 (runtime ad0b647c1a57)`
-- [端到端程序](../tests/e2e.k) 通过。验证范围为纯 K 通过已连接的可信 CRI v1 gRPC 端点请求 Linux Pod 沙箱。限小写标签形式名称、UID、ID，默认运行时，固定日志目录规则。每次消费一条连接，首次只记录返回 ID，重放按 ID 和完整元数据确认就绪，清理分停止和删除两步。失败保留上次观测值，超时或无效应答须外部对账，不可据旧值断言当前状态。未连接真实 containerd、运行容器、验证内核隔离、处理并发或自动查找丢失的 ID。
-- [独立判据及枚举](model.k) 生成 240 个观察值，期望为真的有 6 个，为假的有 234 个。
-- 输入边界为四种 ID、五种状态编码、四种元数据与三种先前状态组合，含缺省 READY、重复字段、跨 UID 和 attempt 错配。独立 HTTP/2 回环另测请求路径、拒绝、超时、状态查询、停止和删除失败重试。未枚举分片或运行时故障。
-- 契约文件 SHA-256 为 `981bb2cfec0641e88a262f4a7f1ac0bd5bd1493df484a4c4ddd25eb3d68befd7`。
+- 实现提交 `f2fdc888832b510b8c673772c7e41c698dc559b3`，工具 `k v0.4.1-65-gaa152f5 (runtime ad0b647c1a57)`
+- [端到端程序](../tests/e2e.k) 通过。验证范围为纯 K 通过已连接的可信 CRI v1 gRPC 端点请求 Linux Pod 沙箱。限小写标签形式名称、UID、ID，默认运行时，固定日志目录规则。每次消费一条连接，首次只记录返回 ID，重放按 ID 和完整元数据确认就绪，清理分停止和删除两步。失败保留上次观测值，超时或无效应答须外部对账，不可据旧值断言当前状态。支持同一沙箱下 attempt 为零的容器创建、启动、查询、停止、删除，验证 ID、容器名和退出码。Linux ARM64 隔离环境已用 containerd 测试本地镜像。未实现镜像拉取、完整容器配置、自动对账或并发控制。
+- [独立判据及枚举](model.k) 生成 390 个观察值，期望为真的有 14 个，为假的有 376 个。
+- 输入边界为四种 ID、五种状态编码、四种元数据与三种先前状态组合，含缺省 READY、重复字段、跨 UID 和 attempt 错配。独立 HTTP/2 回环另测请求路径、拒绝、超时、状态查询、停止和删除失败重试。未枚举分片或运行时故障。另有五种容器状态编码、五种身份、三种历史阶段与两类退出码，检查阶段不可回退、身份及退出码不被污染。保留原有 240 项沙箱检查，追加 150 项容器检查，因此两组 TLC 的观察数从 239、240 扩展至 389、390。
+- 契约文件 SHA-256 为 `370eca7858eb8e39a436669d456776e374c32c8a6dafa7e425edae029af62c35`。
 
 ## 结果
 
 ```text
-states: 479 generated, 240 distinct, 0 left on queue, depth 2
-actions (times enabled): Done=239 Evaluate=239
+states: 779 generated, 390 distinct, 0 left on queue, depth 2
+actions (times enabled): Done=389 Evaluate=389
 VERDICT: PASS
-states: 481 generated, 241 distinct, 0 left on queue, depth 2
-actions (times enabled): Done=240 Evaluate=240
+states: 781 generated, 391 distinct, 0 left on queue, depth 2
+actions (times enabled): Done=390 Evaluate=390
 VERDICT: PASS
 ```
 
@@ -21,7 +21,7 @@ TLC 穷举前 N−1 和全部 N 个观察值。每个编号由 K 测试程序的
 
 ## 反例
 
-在临时副本把 `f.bits > 1` 改为 `f.bits > 2` 后，第 36 号观察值出现反例。预期 0，实际 1，后置条件 1。模型中反转 Observed 判断也触发 ContractHolds 违规。原始源码未被更改。
+在临时副本把 `phase < c.phase` 改为 `phase > c.phase` 后，第 242 号观察值出现反例。预期 0，实际 1，后置条件 0。模型中反转 Observed 判断也触发 ContractHolds 违规。原始源码未被更改。
 
 ## 复核
 
