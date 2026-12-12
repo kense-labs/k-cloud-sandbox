@@ -29,3 +29,19 @@ image_rpc(fd, method, name, ms, state) 消费已连接的描述符。ImageStatus
 | 4 | 删除已应答 | ImageStatus 确认缺失 |
 
 RemoveImage 由调用方单独触发，需自行确保名称没有被并发改指、镜像不再使用且可删除。状态查询确认的是引用消失，未检查共享层回收。镜像拉取由 CRI 运行时执行，未携带认证配置。当前只支持 sha256 摘要和不超过 65530 字节的响应。镜像源证书、授权和下载策略由运行时配置。
+
+### 从本地 Pod 声明恢复
+
+reconcile_pod(socket, body, wanted, ms, out) 接受可信本机 CRI Unix 路径及原始 Pod JSON。每次从 ListPodSandbox 和按沙箱 ID 过滤的 ListContainers 重建状态，退出容器还查询 ContainerStatus。调用方必须按 UID 串行执行，并保留原始声明用于删除。out 是观测结果，不用作重试依据。失败时保持 out 不变，运行时可能已经执行操作。
+
+parse_pod 只接受下列字段，重复、缺失或额外字段均拒绝。正文至多 32768 字节。名称及命名空间使用小写字母、数字和中划线，最多 63 字节。UID 沿用相同字符集，最多 128 字节。command 为 1 至 64 个无 NUL 字符串，首项非空，单项最多 4096 字节，序列化后的声明摘要输入最多 12000 字节。
+
+~~~json
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"worker","namespace":"default","uid":"u-1"},"spec":{"restartPolicy":"Never","containers":[{"name":"task","image":"localhost/example/task:1","imagePullPolicy":"Never","command":["/task"]}]}}
+~~~
+
+仅支持单容器、预装镜像、attempt 0 和 Never 重启策略。应用层也可直接调用 reconcile 传入 Pod、容器名、镜像和命令。intent 将 Pod 元数据及上述参数按长度编码后计算 SHA-256，作为沙箱和容器的 kense.io/intent 注解。注解用于发现声明漂移，不提供身份认证。相同名称不同 UID 分别管理。遇到同 UID 元数据不符、重复 ID、注解不符、额外容器或容器归属不符时返回 5，拒绝接管。运行时须返回创建时间和容器 image_id。支持至多 256 个沙箱，单次 RPC 响应不超过 65530 字节。
+
+- wanted 为真时，每次最多执行创建沙箱、创建容器、启动容器之一。就绪前等待下一次调用。运行中或已退出则保留原实例。返回 0 说明本轮操作成功，需通过 sandbox.ready 和 worker.phase 判断进度。
+- wanted 为假时，停止并移除容器，之后停止并移除空沙箱。未启动容器在停止后直接移除。反复调用直到 sandbox.id 为空，再调用仍保持为空。
+- 每次变更后重新查询并核对 ID。单次 RPC 的读写预算范围为 1 至 60000 毫秒。未覆盖调用方并发写入、跨调用一致快照、失联期间请求延迟生效、多容器 Pod、自动重建、滚动升级或节点注册。

@@ -1,14 +1,16 @@
 namespace cloud_sandbox;
 import std;
+import json;
 import net;
 import .internal.sb_rpc;
 import .internal.sb_pb;
 import .internal.sb_ip;
 import .internal.sb_reference;
-struct Pod { name: u8[..63] = "", uid: u8[..128] = "", space: u8[..63] = "", attempt: i64 = 0, }
+import .internal.sb_hash;
+struct Pod { name: u8[..63] = "", uid: u8[..128] = "", space: u8[..63] = "", attempt: i64 = 0, binding: u8[..64] = "", }
 struct State { pod: Pod = Pod { .. }, id: u8[..128] = "", ready: bool = false, stopped: bool = false, }
 fn sandbox_diagnostic(rc: i64) -> const u8[:] {
-    if rc == 0 { return "ok"; } if rc == 1 { return "invalid transition or metadata"; } if rc == 2 { return "RPC outcome unknown, reconcile"; } if rc == 3 { return "invalid runtime reply"; } return "runtime refused";
+    if rc == 0 { return "ok"; } if rc == 1 { return "invalid transition or metadata"; } if rc == 2 { return "RPC outcome unknown, reconcile"; } if rc == 3 { return "invalid runtime reply"; } if rc == 5 { return "workload identity conflict"; } return "runtime refused";
 }
 fn valid(s: const u8[:]) -> bool {
     if s.len == 0 || s[0] == 45 || s[s.len - 1] == 45 { return false; }
@@ -58,7 +60,7 @@ fn launch_isolated(fd: i64, p: const Pod&, ms: i64, s: State&) -> i64 {
     if ms < 1 || ms > 60000 || !valid(p.name) || !valid(p.uid) || !valid(p.space) || p.attempt < 0 || p.attempt > 4294967295 || s.stopped { return 1; }
     var req = str(""); var reply = str("");
     if s.id.len > 0 {
-        if metadata(p) != metadata(s.pod) { return 1; } field(req, 10, s.id);
+        if p.binding[..] != s.pod.binding[..] || metadata(p) != metadata(s.pod) { return 1; } field(req, 10, s.id);
         let rc = exchange(fd, "PodSandboxStatus", req, ms, reply); if rc != 0 { return rc; } return observe(reply, s);
     }
     field(req, 10, pod_config(p));
@@ -77,6 +79,7 @@ fn cleanup(fd: i64, ms: i64, s: State&) -> i64 {
 fn pod_config(p: const Pod&) -> u8[>..] {
     var config = str(""); field(config, 10, metadata(p)); field(config, 18, p.name);
     field(config, 26, str("/var/log/pods/", p.space, "_", p.name, "_", p.uid));
+    annotate(config, 58, p.binding);
     // Linux security_context.namespace_options with POD for network, PID and IPC.
     field(config, 66, "\x12\x02\x0a\x00"); return config;
 }
@@ -89,6 +92,7 @@ fn create_container(fd: i64, s: const State&, name: const u8[:], image: const u8
     var m = str(""); field(m, 10, name); var spec = str(""); field(spec, 10, image);
     var config = str(""); field(config, 10, m); field(config, 18, spec);
     for i in command.len { let arg = command[i]; if (i == 0 && arg.len == 0) || arg.len > 4096 || contains(arg, 0) || config.len + arg.len > 12000 { return 1; } field(config, 26, arg); }
+    annotate(config, 82, s.pod.binding);
     field(config, 90, str(name, ".log")); field(config, 122, "");
     var req = str(""); field(req, 10, s.id); field(req, 18, config); field(req, 26, pod_config(s.pod));
     var reply = str(""); let rc = exchange(fd, "CreateContainer", req, ms, reply); if rc != 0 { return rc; }
@@ -270,4 +274,252 @@ fn ensure_image(socket: const u8[:], name: const u8[:], ms: i64, s: Image&) -> i
         if s.phase == 3 { return 0; }
     }
     return 3;
+}
+
+// An immutable, single-container intent. The caller serializes work per UID.
+struct Instance { sandbox: State = State { .. }, worker: Container = Container { .. }, image_id: u8[..512] = "" }
+fn annotate(config: u8[>..]&, tag: u8, binding: const u8[:]) {
+    if binding.len == 0 { return; }
+    var pair = str(""); field(pair, 10, "kense.io/intent"); field(pair, 18, binding);
+    field(config, tag, pair);
+}
+fn intent(p: const Pod&, name: const u8[:], image: const u8[:], command: const u8[:][:], out: Pod&) -> bool {
+    if !valid(p.name) || !valid(p.uid) || !valid(p.space) || p.attempt < 0 || p.attempt > 4294967295 || !valid(name) || name.len > 63 || command.len > 64 { return false; }
+    var normalized = str(""); var parts = sb_reference::Parts { .. };
+    if sb_reference::parse_reference(image, false, normalized, parts) != 0 { return false; }
+    var data = metadata(p); field(data, 42, name); field(data, 50, image);
+    for i in command.len {
+        let arg = command[i];
+        if (i == 0 && arg.len == 0) || arg.len > 4096 || contains(arg, 0) { return false; }
+        field(data, 58, arg);
+        if data.len > 12000 { return false; }
+    }
+    let key = sb_hash::sha256_hex(data);
+    if p.binding.len > 0 && p.binding[..] != key[..] { return false; }
+    out = p; out.binding = key; return true;
+}
+fn binding_matches(raw: const u8[:], fields: const sb_pb::Field[:], number: i64, key: const u8[:]) -> bool {
+    var matched = false;
+    for f in fields {
+        if f.number != number { continue; }
+        if f.wire != 2 { return false; }
+        let entry = raw[f.payload..f.stop]; var pair: sb_pb::Field[>..] = []; var off = 0;
+        if sb_pb::parse_message(entry, 0, pair, off) != 0 { return false; }
+        var named = false; var special = false; var value = false; var equal = false;
+        for part in pair {
+            if part.number == 1 {
+                if named || part.wire != 2 { return false; }
+                named = true; special = entry[part.payload..part.stop] == "kense.io/intent";
+            }
+            if part.number == 2 {
+                if value || part.wire != 2 { return false; }
+                value = true; equal = entry[part.payload..part.stop] == key;
+            }
+        }
+        if !named { return false; }
+        if special { if matched || !equal { return false; } matched = true; }
+    }
+    return matched;
+}
+// Decode one sandbox, distinguishing unrelated UIDs from an ambiguous owner.
+fn listed_pod(raw: const u8[:], p: const Pod&, found: State&, ids: u8[..128][>..]&) -> i64 {
+    var fs: sb_pb::Field[>..] = []; var pos = 0;
+    if sb_pb::parse_message(raw, 0, fs, pos) != 0 { return 3; }
+    var id = str(""); var meta = str(""); var state = false; var ready = true; var time = false;
+    for f in fs {
+        let data = raw[f.payload..f.stop];
+        if f.number == 1 { if id.len > 0 || f.wire != 2 || data.len == 0 { return 3; } id.append(data); }
+        if f.number == 2 { if meta.len > 0 || f.wire != 2 || data.len == 0 { return 3; } meta.append(data); }
+        if f.number == 3 { if state || f.wire != 0 || f.bits > 1 { return 3; } state = true; ready = f.bits == 0; }
+        if f.number == 4 { if time || f.wire != 0 || f.bits == 0 || f.bits > 9223372036854775807 { return 3; } time = true; }
+    }
+    if !time || id.len == 0 || meta.len == 0 { return 3; }
+    var parts: sb_pb::Field[>..] = [];
+    if sb_pb::parse_message(meta, 0, parts, pos) != 0 { return 3; }
+    var uid = str("");
+    for part in parts { if part.number == 2 {
+        if uid.len > 0 || part.wire != 2 || part.payload == part.stop { return 3; }
+        uid.append(meta[part.payload..part.stop]);
+    } }
+    if uid.len == 0 || id.len > 128 || ids.len >= 256 { return 3; }
+    for prev in ids { if prev[..] == id[..] { return 5; } }
+    ids.push(id);
+    if uid[..] != p.uid[..] { return 0; }
+    if found.id.len != 0 || !matches(meta, p) || !binding_matches(raw, fs, 6, p.binding) { return 5; }
+    if id.len > 128 || !valid(id) { return 3; }
+    found = State { p, id, ready, false }; return 0;
+}
+fn pod_list(raw: const u8[:], p: const Pod&, out: State&) -> i64 {
+    if raw.len > 65530 || p.binding.len != 64 || !valid(p.uid) { return 1; }
+    var fs: sb_pb::Field[>..] = []; var pos = 0;
+    if sb_pb::parse_message(raw, 0, fs, pos) != 0 { return 3; }
+    var found = State { .. }; var ids: u8[..128][>..] = [];
+    for f in fs {
+        if f.number != 1 { continue; }
+        if f.wire != 2 { return 3; }
+        let body = raw[f.payload..f.stop];
+        let rc = listed_pod(body, p, found, ids); if rc != 0 { return rc; }
+    }
+    out = found; return 0;
+}
+fn worker_list(raw: const u8[:], s: const State&, name: const u8[:], image: const u8[:], out: Instance&) -> i64 {
+    if raw.len > 65530 || !valid(s.id) || s.pod.binding.len != 64 || !valid(name) || name.len > 63 { return 1; }
+    var fs: sb_pb::Field[>..] = []; var pos = 0;
+    if sb_pb::parse_message(raw, 0, fs, pos) != 0 { return 3; }
+    var next = Instance { sandbox: s, .. };
+    for f in fs {
+        if f.number != 1 { continue; }
+        if f.wire != 2 { return 3; }
+        if next.worker.id.len != 0 { return 5; }
+        let body = raw[f.payload..f.stop]; var parts: sb_pb::Field[>..] = [];
+        if sb_pb::parse_message(body, 0, parts, pos) != 0 { return 3; }
+        var seen = [false; 11]; var phase = 1;
+        for part in parts {
+            let i = part.number;
+            if i > 10 || i == 8 || i == 9 { continue; }
+            if seen[i] { return 3; } seen[i] = true;
+            let data = body[part.payload..part.stop];
+            if i == 6 || i == 7 {
+                if part.wire != 0 { return 3; }
+                if i == 6 { if part.bits > 2 { return 3; } phase = 1 + (part.bits as i64); }
+                else if part.bits == 0 || part.bits > 9223372036854775807 { return 3; }
+                continue;
+            }
+            if part.wire != 2 { return 3; }
+            if i == 1 { if !valid(data) || data.len > 128 { return 3; } next.worker.id = data; }
+            if i == 2 && data != s.id[..] { return 5; }
+            if i == 3 && !container_meta(data, name) { return 5; }
+            if i == 4 { var spec = str(""); if !payload(data, spec) || spec[..] != image { return 5; } }
+            if i == 10 { if !image_id(data) { return 3; } next.image_id = data; }
+        }
+        if !seen[1] || !seen[2] || !seen[3] || !seen[4] || !seen[7] || !seen[10] { return 3; }
+        if !binding_matches(body, parts, 9, s.pod.binding) { return 5; }
+        next.worker.name = name; next.worker.sandbox = s.id; next.worker.phase = phase;
+    }
+    out = next; return 0;
+}
+
+fn list_rpc(socket: const u8[:], method: const u8[:], req: const u8[:], ms: i64, out: u8[>..]&) -> i64 {
+    let fd = net::connect_unix(socket); if fd <= 0 { return 2; } defer net::close(fd);
+    return exchange(fd, method, req, ms, out);
+}
+fn discover(socket: const u8[:], p: const Pod&, name: const u8[:], image: const u8[:], ms: i64, out: Instance&) -> i64 {
+    if socket.len < 2 || socket.len > 103 || socket[0] != 47 || contains(socket, 0) || p.binding.len != 64 || ms < 1 || ms > 60000 { return 1; }
+    var reply = str(""); var next = Instance { .. };
+    let a = list_rpc(socket, "ListPodSandbox", "", ms, reply); if a != 0 { return a; }
+    var s = State { .. }; let b = pod_list(reply, p, s); if b != 0 { return b; }
+    if s.id.len > 0 {
+        var filter = str(""); field(filter, 26, s.id); var req = str(""); field(req, 10, filter);
+        reply.clear();
+        let c = list_rpc(socket, "ListContainers", req, ms, reply); if c != 0 { return c; }
+        let d = worker_list(reply, s, name, image, next); if d != 0 { return d; }
+        if next.worker.phase == 3 {
+            // The list has no exit code. Require a matching terminal status.
+            next.worker.phase = 2;
+            let fd = net::connect_unix(socket); if fd <= 0 { return 2; }
+            let rc = control(fd, "ContainerStatus", ms, next.worker);
+            if rc != 0 { return rc; }
+            if next.worker.phase != 3 { return 3; }
+        }
+    }
+    out = next; return 0;
+}
+// Rebuild from CRI at every step. Never replay a mutation from cached output.
+fn reconcile(socket: const u8[:], pod: const Pod&, name: const u8[:], image: const u8[:], command: const u8[:][:], wanted: bool, ms: i64, out: Instance&) -> i64 {
+    var p = Pod { .. }; if !intent(pod, name, image, command, p) { return 1; }
+    var current = Instance { .. };
+    let rc = discover(socket, p, name, image, ms, current); if rc != 0 { return rc; }
+    let present = current.sandbox.id.len != 0;
+    if (!wanted && !present) || (wanted && present && (!current.sandbox.ready || current.worker.phase >= 2)) { out = current; return 0; }
+    let fd = net::connect_unix(socket); if fd <= 0 { return 2; }
+    var status = 0;
+    if wanted {
+        if !present { status = launch_isolated(fd, p, ms, current.sandbox); }
+        else if current.worker.phase == 0 { status = create_container(fd, current.sandbox, name, image, command, ms, current.worker); }
+        else { status = control(fd, "StartContainer", ms, current.worker); }
+    } else if current.worker.phase > 0 {
+        let created = current.worker.phase == 1;
+        let op = if current.worker.phase == 3 { "RemoveContainer" } else { "StopContainer" };
+        status = control(fd, op, ms, current.worker);
+        // A never-started container can remain CREATED after a successful stop.
+        if status == 0 && created {
+            let remove = net::connect_unix(socket); if remove <= 0 { return 2; }
+            status = control(remove, "RemoveContainer", ms, current.worker);
+        }
+    } else {
+        status = cleanup(fd, ms, current.sandbox);
+        if status == 0 {
+            let remove = net::connect_unix(socket); if remove <= 0 { return 2; }
+            status = cleanup(remove, ms, current.sandbox);
+        }
+    }
+    if status != 0 { return status; }
+    var observed = Instance { .. };
+    let check = discover(socket, p, name, image, ms, observed); if check != 0 { return check; }
+    if current.sandbox.id[..] != observed.sandbox.id[..] || current.worker.id[..] != observed.worker.id[..] { return 5; }
+    out = observed; return 0;
+}
+
+// Reject all unhandled Pod fields and duplicate keys instead of silently
+// dropping intent. This entry point operates on preloaded images only.
+struct Manifest { pod: Pod = Pod { .. }, name: u8[..63] = "", image: u8[..512] = "", argv: u8[..12000] = "" }
+fn exact_keys(n: json::Node?, keys: const u8[:][:]) -> bool {
+    if keys.len > 62 { return false; }
+    guard n else { return false; }
+    match n.val { Obj => {}, _ => { return false; }, }
+    var seen = 0; var child = n.first;
+    while child {
+        var known = false;
+        for i in keys.len {
+            if child.key == keys[i] {
+                if (seen & (1 << i)) != 0 { return false; }
+                seen |= 1 << i; known = true; break;
+            }
+        }
+        if !known { return false; }
+        child .= child.next;
+    }
+    return seen == (1 << keys.len) - 1;
+}
+fn parse_pod(body: const u8[:], out: Manifest&) -> bool {
+    if body.len == 0 || body.len > 32768 { return false; }
+    var nodes: json::Node[>..] = []; var decoded = str("");
+    let root, err = json::parse(body, nodes, decoded);
+    if err.len > 0 || !exact_keys(root, ["apiVersion", "kind", "metadata", "spec"]) { return false; }
+    let version, v = json::as_string(json::member(root, "apiVersion"));
+    let kind, k = json::as_string(json::member(root, "kind"));
+    let meta = json::member(root, "metadata"); let spec = json::member(root, "spec");
+    if !v || !k || version != "v1" || kind != "Pod" || !exact_keys(meta, ["namespace", "name", "uid"]) || !exact_keys(spec, ["restartPolicy", "containers"]) { return false; }
+    let ns, a = json::as_string(json::member(meta, "namespace"));
+    let pod, b = json::as_string(json::member(meta, "name"));
+    let uid, c = json::as_string(json::member(meta, "uid"));
+    let policy, d = json::as_string(json::member(spec, "restartPolicy"));
+    if !a || !b || !c || !d || ns.len > 63 || pod.len > 63 || uid.len > 128 || policy != "Never" { return false; }
+    let list = json::member(spec, "containers"); guard list else { return false; }
+    match list.val { Arr => {}, _ => { return false; }, }
+    let one = list.first; guard one else { return false; }
+    if one.next || !exact_keys(one, ["name", "image", "imagePullPolicy", "command"]) { return false; }
+    let name, e = json::as_string(json::member(one, "name"));
+    let image, f = json::as_string(json::member(one, "image"));
+    let pull, g = json::as_string(json::member(one, "imagePullPolicy"));
+    if !e || !f || !g || pull != "Never" || name.len > 63 || image.len > 512 { return false; }
+    let command = json::member(one, "command"); guard command else { return false; }
+    match command.val { Arr => {}, _ => { return false; }, }
+    var arg = command.first; var argv = str(""); var count = 0;
+    while arg {
+        let text, ok = json::as_string(arg);
+        if !ok || contains(text, 0) || count >= 64 || (count == 0 && text.len == 0) { return false; }
+        if count > 0 { argv.push(0); }
+        argv.append(text); count += 1; arg .= arg.next;
+    }
+    if count == 0 || argv.len > 12000 { return false; }
+    let base = Pod { pod, uid, ns, 0, .. }; var bound = Pod { .. };
+    let args = split(argv, 0);
+    if args.len != count || !intent(base, name, image, args, bound) { return false; }
+    out = Manifest { bound, name, image, argv }; return true;
+}
+fn reconcile_pod(socket: const u8[:], body: const u8[:], wanted: bool, ms: i64, out: Instance&) -> i64 {
+    var spec = Manifest { .. }; if !parse_pod(body, spec) { return 1; }
+    let command = split(spec.argv, 0);
+    return reconcile(socket, spec.pod, spec.name, spec.image, command, wanted, ms, out);
 }

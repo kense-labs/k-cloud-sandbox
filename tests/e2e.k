@@ -9,6 +9,7 @@ fn response(peer: i64, body: const u8[:], denied: bool) {
 }
 fn main() {
     image_calls();
+    recovery();
     let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
     let pod = cloud_sandbox::Pod { "p", "u", "n", 0 }; var s = cloud_sandbox::State { .. };
     let methods = ["RunPodSandbox", "RunPodSandbox", "RunPodSandbox", "PodSandboxStatus", "PodSandboxStatus", "StopPodSandbox", "RemovePodSandbox", "RemovePodSandbox"];
@@ -84,4 +85,34 @@ fn image_calls() {
     var pinned = cloud_sandbox::Image { .. };
     assert(cloud_sandbox::image_reply("ImageStatus", digest, wire, pinned) == 0 && pinned.id[..] == "z");
     var blank = cloud_sandbox::Image { .. }; assert(!cloud_sandbox::image_allowed("ImageStatus", "../unsafe", blank));
+}
+
+fn recovery() {
+    let raw = "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"uid\":\"u\",\"name\":\"p\",\"namespace\":\"n\"},\"spec\":{\"containers\":[{\"name\":\"w\",\"image\":\"app:1\",\"imagePullPolicy\":\"Never\",\"command\":[\"/app\",\"a\",\"b\"]}],\"restartPolicy\":\"Never\"}}";
+    var spec = cloud_sandbox::Manifest { .. }; assert(cloud_sandbox::parse_pod(raw, spec));
+    let alt = ["/app", "ab"]; var bound = cloud_sandbox::Pod { .. };
+    assert(!cloud_sandbox::intent(spec.pod, "w", "app:1", alt, bound));
+    var p = spec.pod; p.binding = "";
+    assert(cloud_sandbox::intent(p, "w", "app:1", alt, bound) && bound.binding[..] != spec.pod.binding[..]);
+    var node = str("\x0a\x01s\x20\x01"); cloud_sandbox::field(node, 18, cloud_sandbox::metadata(p));
+    cloud_sandbox::annotate(node, 50, spec.pod.binding);
+    var wire = str(""); cloud_sandbox::field(wire, 10, node);
+    var state = cloud_sandbox::State { .. };
+    assert(cloud_sandbox::pod_list(wire, spec.pod, state) == 0 && state.ready && state.id[..] == "s");
+    assert(cloud_sandbox::pod_list(wire, bound, state) == 5 && state.pod.binding[..] == spec.pod.binding[..]);
+    for i in wire.len {
+        if i > 0 { assert(cloud_sandbox::pod_list(wire[..i], spec.pod, state) != 0 && state.id[..] == "s"); }
+    }
+    var job = str("\x0a\x01c\x12\x01s\x1a\x03\x0a\x01w\x22\x07\x0a\x05app:1\x30\x01\x38\x01\x52\x01x");
+    cloud_sandbox::annotate(job, 74, spec.pod.binding);
+    var list = str(""); cloud_sandbox::field(list, 10, job);
+    var out = cloud_sandbox::Instance { .. };
+    assert(cloud_sandbox::worker_list(list, state, spec.name, spec.image, out) == 0 && out.worker.phase == 2 && out.worker.id[..] == "c");
+    for i in list.len {
+        if i > 0 { assert(cloud_sandbox::worker_list(list[..i], state, spec.name, spec.image, out) != 0 && out.worker.id[..] == "c"); }
+    }
+    cloud_sandbox::field(list, 10, job);
+    assert(cloud_sandbox::worker_list(list, state, spec.name, spec.image, out) == 5 && out.worker.id[..] == "c");
+    assert(cloud_sandbox::reconcile_pod("", raw, false, 1000, out) == 1 && out.worker.id[..] == "c");
+    print("Pod JSON, intent ownership, list truncation and ambiguity OK");
 }

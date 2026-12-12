@@ -41,6 +41,8 @@ fn main() { var k = 0;
         law(k, want, ok, post && s.id[..] == "s" && s.ready); k += 1;
     } } }
     for i in image_count { image_case(i); }
+    for i in 256 { sandbox_case(i); } for i in 256 { worker_case(i); }
+    for i in 128 { manifest_case(i); }
 }
 
 fn image_case(i: i64) {
@@ -80,4 +82,107 @@ fn image_case(i: i64) {
         post = post && s.id[..] == (if expected == 1 { "" } else if mode == 5 { "y" } else { "x" });
     }
     law(690 + i, want, ok, post);
+}
+
+fn envelope(tag: u8, value: const u8[:], out: u8[>..]&) {
+    out.push(tag); if value.len >= 128 { out.push(value.len as u8); out.push(1); } else { out.push(value.len as u8); } out.append(value);
+}
+fn stamp(tag: u8, key: const u8[:], out: u8[>..]&) {
+    var entry = str("\x0a\x0fkense.io/intent"); envelope(18, key, entry); envelope(tag, entry, out);
+}
+fn sandbox_case(i: i64) {
+    let mode = i % 16; let mark = (i / 16) % 4; let other = i / 64;
+    let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let p = cloud_sandbox::Pod { "p", "u", "n", 0, key };
+    var raw = str(""); var body = str("\x0a\x01s");
+    var meta = str("\x0a\x01p\x12\x01u\x1a\x01n");
+    if mode == 2 { meta[2] = 120; }
+    if mode == 3 { meta[8] = 120; }
+    if mode == 4 { meta.append("\x20\x01"); }
+    if mode == 5 { meta.append("\x12\x01u"); }
+    if mode == 6 { meta[5] = 120; }
+    if mode == 7 { body.append("\x0a\x01x"); }
+    if mode == 8 { body.append("\x18\x02"); }
+    if mode == 9 { body.append("\x18\0\x18\0"); }
+    if mode == 1 { body.append("\x18\x01"); }
+    if mode == 10 { body.append("\x20\0"); } else if mode != 11 { body.append("\x20\x01"); }
+    envelope(18, meta, body);
+    if mark != 1 { stamp(50, if mark == 2 { "wrong" } else { key }, body); }
+    if mark == 3 { stamp(50, key, body); }
+    if mode == 12 { body.push(10); }
+    if mode != 13 { envelope(10, body, raw); }
+    if mode == 14 { raw.append("\x0a\0"); }
+    if mode == 15 { raw.pop(); }
+    if other != 0 {
+        var extra = str("\x0a\x01z\x12\x09\x0a\x01p\x12\x01v\x1a\x01n\x20\x01");
+        if other == 2 { extra[10] = 117; }
+        if other == 3 { extra[2] = 115; }
+        envelope(10, extra, raw);
+    }
+    var out = cloud_sandbox::State { p, "old", true, true };
+    let rc = cloud_sandbox::pod_list(raw, p, out);
+    let hit = mode < 2 && mark == 0;
+    let want = (hit || mode == 6 || mode == 13) && other != 2 && (other != 3 || mode == 13);
+    let post = if !want { out.id[..] == "old" && out.ready && out.stopped } else if hit { out.id[..] == "s" && out.pod.uid[..] == "u" && out.ready == (mode == 0) && !out.stopped } else { out.id.len == 0 && !out.ready };
+    law(1266 + i, want, rc == 0, post);
+}
+fn worker_case(i: i64) {
+    let mode = i % 16; let mark = i / 16 % 4; let state = i / 64;
+    let key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let p = cloud_sandbox::Pod { "p", "u", "n", 0, key }; let s = cloud_sandbox::State { p, "s", true, false };
+    var body = str("\x0a\x01c\x12\x01s\x1a\x03\x0a\x01w\x22\x03\x0a\x01i\x38\x01\x52\x01x");
+    if mode == 1 { body[5] = 122; }
+    if mode == 2 { body[10] = 122; }
+    if mode == 3 { body[15] = 122; }
+    if mode == 4 { body[17] = 0; }
+    if mode == 5 { body[20] = 32; }
+    if mode == 6 { body.append("\x12\x01s"); }
+    if mode == 7 { body.append("\x30\x01\x30\x01"); }
+    if mode == 8 { body.append("\x0a\x01c"); }
+    if mode == 9 { body.append("\x52\x01x"); }
+    if mode == 10 { body[2] = 0; }
+    if mode == 11 { body[8] = 16; }
+    if mode == 12 { body[13] = 16; }
+    if state != 0 { body.push(48); body.push(state as u8); }
+    if mark != 1 { stamp(74, if mark == 2 { "wrong" } else { key }, body); }
+    if mark == 3 { stamp(74, key, body); }
+    var raw = str("");
+    if mode != 13 { envelope(10, body, raw); }
+    if mode == 14 { envelope(10, body, raw); }
+    if mode == 15 { raw.pop(); }
+    var out = cloud_sandbox::Instance { .. }; out.worker.id = "old"; out.image_id = "prior";
+    let ok = cloud_sandbox::worker_list(raw, s, "w", "i", out) == 0;
+    let want = mode == 13 || (mode == 0 && mark == 0 && state < 3);
+    let post = if !want { out.worker.id[..] == "old" && out.image_id[..] == "prior" } else if mode == 13 { out.worker.id.len == 0 && out.sandbox.id[..] == "s" } else { out.worker.id[..] == "c" && out.worker.phase == state + 1 && out.worker.name[..] == "w" && out.worker.sandbox[..] == "s" && out.image_id[..] == "x" };
+    law(1522 + i, want, ok, post);
+}
+fn manifest_case(i: i64) {
+    let mode = i % 16; let kind = i / 16 % 2; let command = i / 32;
+    let args = ["[\"/app\"]", "[\"/app\",\"x\"]", "[\"\"]", "[\"a\\u0000b\"]"];
+    var body = str("{\"apiVersion\":\"v1\",\"kind\":\"", if kind == 0 { "Pod" } else { "Job" }, "\",\"metadata\":{\"name\":\"p\",\"namespace\":\"n\",\"uid\":\"u\"");
+    if mode == 1 { body.append(",\"uid\":\"u\""); }
+    if mode == 2 { body.append(",\"labels\":{}"); }
+    let restart = if mode == 3 { "Always" } else { "Never" };
+    body.append(str("},\"spec\":{\"restartPolicy\":\"", restart, "\",\"containers\":["));
+    let image = if mode == 4 { "../app" } else { "app:1" };
+    let pull = if mode == 5 { "Always" } else { "Never" };
+    body.append(str("{\"name\":\"w\",\"image\":\"", image, "\",\"imagePullPolicy\":\"", pull, "\",\"command\":", args[command]));
+    if mode == 6 { body.append(",\"command\":[]"); }
+    if mode == 7 { body.append(",\"args\":[]"); }
+    if mode == 8 { body.append(",\"securityContext\":{}"); }
+    body.push(125);
+    if mode == 9 { body.append(",{}"); }
+    body.push(93);
+    if mode == 10 { body.append(",\"hostNetwork\":true"); }
+    if mode == 11 { body.append(",\"containers\":[]"); }
+    body.push(125);
+    if mode == 12 { body.append(",\"kind\":\"Pod\""); }
+    if mode != 13 { body.push(125); }
+    if mode == 14 { body.append("{}"); }
+    if mode == 15 { body.append("\n"); }
+    var out = cloud_sandbox::Manifest { .. }; out.name = "old";
+    let ok = cloud_sandbox::parse_pod(body, out);
+    let want = kind == 0 && command < 2 && (mode == 0 || mode == 15);
+    let post = if !want { out.name[..] == "old" } else { out.pod.uid[..] == "u" && out.pod.binding.len == 64 && out.name[..] == "w" && out.image[..] == "app:1" && out.argv[..] == (if command == 0 { "/app" } else { "/app\0x" }) };
+    law(1778 + i, want, ok, post);
 }
