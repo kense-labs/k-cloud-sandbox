@@ -1,0 +1,25 @@
+import std;
+import cloud_sandbox from "..";
+import net;
+fn response(peer: i64, body: const u8[:], denied: bool) {
+    var wire = str("\0\0\0\x04\0\0\0\0\0\0\0\x0e\x01\x04\0\0\0\x01\x88\x5f\x8b\x1d\x75\xd0\x62\x0d\x26\x3d\x4c\x4d\x65\x64\0\0");
+    wire.push((5 + body.len) as u8); wire.append("\0\0\0\0\0\x01\0\0\0\0"); wire.push(body.len as u8); wire.append(body);
+    wire.append("\0\0\x0f\x01\x05\0\0\0\x01\x00\x0bgrpc-status\x01"); wire.append(if denied { "7" } else { "0" });
+    assert(net::write_all(peer, wire));
+}
+fn main() {
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    let pod = cloud_sandbox::Pod { "p", "u", "n", 0 }; var s = cloud_sandbox::State { .. };
+    let methods = ["RunPodSandbox", "RunPodSandbox", "RunPodSandbox", "PodSandboxStatus", "PodSandboxStatus", "StopPodSandbox", "RemovePodSandbox", "RemovePodSandbox"];
+    for i in 8 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000); let peer = net::accept(l, 1000); assert(fd > 0 && peer > 0 && net::set_timeout(peer, 1000, 1000)); defer net::close(peer);
+        if i != 0 { response(peer, if i == 2 { "\x0a\x01s" } else if i == 3 { "\x0a\x0e\x0a\x01s\x12\x09\x0a\x01p\x12\x01u\x1a\x01n" } else { "" }, i == 1 || i == 6); }
+        var rc = 0; if i < 5 { rc = cloud_sandbox::launch_isolated(fd, pod, if i == 0 { 20 } else { 1000 }, s); } else { rc = cloud_sandbox::cleanup(fd, 1000, s); }
+        let expected = [2, 4, 0, 0, 3, 0, 4, 0]; assert(rc == expected[i]);
+        assert(s.ready == (i == 3 || i == 4) && s.stopped == (i == 5 || i == 6) && s.id[..] == (if i >= 2 && i < 7 { "s" } else { "" }));
+        var req = str(""); loop { let n = net::read(peer, req, 2048); assert(n >= 0); if n == 0 { break; } }
+        assert(find(req, str("/runtime.v1.RuntimeService/", methods[i])) >= 0);
+        if i < 3 { assert(find(req, "/var/log/pods/n_p_u") >= 0 && find(req, "\x42\x04\x12\x02\x0a\x00") >= 0); } else { assert(find(req, "\x0a\x01s") >= 0); }
+    }
+    assert(cloud_sandbox::sandbox_diagnostic(4) == "runtime refused"); print("E2E OK");
+}
