@@ -404,14 +404,9 @@ fn list_rpc(socket: const u8[:], method: const u8[:], req: const u8[:], ms: i64,
     return exchange(fd, method, req, ms, out);
 }
 fn discover(socket: const u8[:], p: const Pod&, name: const u8[:], image: const u8[:], ms: i64, out: Instance&) -> i64 {
-    if socket.len < 2 || socket.len > 103 || socket[0] != 47 || contains(socket, 0) || p.binding.len != 64 || ms < 1 || ms > 60000 { return 1; }
-    var reply = str(""); var next = Instance { .. };
-    let a = list_rpc(socket, "ListPodSandbox", "", ms, reply); if a != 0 { return a; }
-    var s = State { .. }; let b = pod_list(reply, p, s); if b != 0 { return b; }
+    var reply = str(""); var s = State { .. }; var next = Instance { .. };
+    let status = inventory(socket, p, ms, s, reply); if status != 0 { return status; }
     if s.id.len > 0 {
-        var filter = str(""); field(filter, 26, s.id); var req = str(""); field(req, 10, filter);
-        reply.clear();
-        let c = list_rpc(socket, "ListContainers", req, ms, reply); if c != 0 { return c; }
         let d = worker_list(reply, s, name, image, next); if d != 0 { return d; }
         if next.worker.phase == 3 {
             // The list has no exit code. Require a matching terminal status.
@@ -431,28 +426,7 @@ fn reconcile(socket: const u8[:], pod: const Pod&, name: const u8[:], image: con
     let rc = discover(socket, p, name, image, ms, current); if rc != 0 { return rc; }
     let present = current.sandbox.id.len != 0;
     if (!wanted && !present) || (wanted && present && (!current.sandbox.ready || current.worker.phase >= 2)) { out = current; return 0; }
-    let fd = net::connect_unix(socket); if fd <= 0 { return 2; }
-    var status = 0;
-    if wanted {
-        if !present { status = launch_isolated(fd, p, ms, current.sandbox); }
-        else if current.worker.phase == 0 { status = create_container(fd, current.sandbox, name, image, command, ms, current.worker); }
-        else { status = control(fd, "StartContainer", ms, current.worker); }
-    } else if current.worker.phase > 0 {
-        let created = current.worker.phase == 1;
-        let op = if current.worker.phase == 3 { "RemoveContainer" } else { "StopContainer" };
-        status = control(fd, op, ms, current.worker);
-        // A never-started container can remain CREATED after a successful stop.
-        if status == 0 && created {
-            let remove = net::connect_unix(socket); if remove <= 0 { return 2; }
-            status = control(remove, "RemoveContainer", ms, current.worker);
-        }
-    } else {
-        status = cleanup(fd, ms, current.sandbox);
-        if status == 0 {
-            let remove = net::connect_unix(socket); if remove <= 0 { return 2; }
-            status = cleanup(remove, ms, current.sandbox);
-        }
-    }
+    let status = apply_step(socket, p, name, image, command, wanted, ms, current);
     if status != 0 { return status; }
     var observed = Instance { .. };
     let check = discover(socket, p, name, image, ms, observed); if check != 0 { return check; }
@@ -481,7 +455,14 @@ fn exact_keys(n: json::Node?, keys: const u8[:][:]) -> bool {
     }
     return seen == (1 << keys.len) - 1;
 }
+struct Plan { pod: Pod = Pod { .. }, count: i64 = 0, specs: Manifest[8] = [default<Manifest>(); 8] }
+struct Workload { sandbox: State = State { .. }, count: i64 = 0, items: Instance[8] = [default<Instance>(); 8] }
 fn parse_pod(body: const u8[:], out: Manifest&) -> bool {
+    var plan = Plan { .. };
+    if !parse_plan(body, plan) || plan.count != 1 { return false; }
+    out = plan.specs[0]; return true;
+}
+fn parse_plan(body: const u8[:], out: Plan&) -> bool {
     if body.len == 0 || body.len > 32768 { return false; }
     var nodes: json::Node[>..] = []; var decoded = str("");
     let root, err = json::parse(body, nodes, decoded);
@@ -497,8 +478,25 @@ fn parse_pod(body: const u8[:], out: Manifest&) -> bool {
     if !a || !b || !c || !d || ns.len > 63 || pod.len > 63 || uid.len > 128 || policy != "Never" { return false; }
     let list = json::member(spec, "containers"); guard list else { return false; }
     match list.val { Arr => {}, _ => { return false; }, }
-    let one = list.first; guard one else { return false; }
-    if one.next || !exact_keys(one, ["name", "image", "imagePullPolicy", "command"]) { return false; }
+    let base = Pod { pod, uid, ns, 0, .. };
+    var plan = Plan { pod: base, .. };
+    var keys = str("kense.io/pod/v1");
+    var child = list.first;
+    while child {
+        if plan.count >= 8 { return false; }
+        var spec_item = Manifest { .. };
+        if !parse_spec(child, base, spec_item) { return false; }
+        for j in plan.count { if plan.specs[j].name[..] == spec_item.name[..] { return false; } }
+        keys.append(spec_item.pod.binding);
+        plan.specs[plan.count] = spec_item; plan.count += 1; child .= child.next;
+    }
+    if plan.count == 0 { return false; }
+    if plan.count == 1 { plan.pod.binding = plan.specs[0].pod.binding; }
+    else { plan.pod.binding = sb_hash::sha256_hex(keys); }
+    out = plan; return true;
+}
+fn parse_spec(one: json::Node&, base: const Pod&, out: Manifest&) -> bool {
+    if !exact_keys(one, ["name", "image", "imagePullPolicy", "command"]) { return false; }
     let name, e = json::as_string(json::member(one, "name"));
     let image, f = json::as_string(json::member(one, "image"));
     let pull, g = json::as_string(json::member(one, "imagePullPolicy"));
@@ -513,7 +511,7 @@ fn parse_pod(body: const u8[:], out: Manifest&) -> bool {
         argv.append(text); count += 1; arg .= arg.next;
     }
     if count == 0 || argv.len > 12000 { return false; }
-    let base = Pod { pod, uid, ns, 0, .. }; var bound = Pod { .. };
+    var bound = Pod { .. };
     let args = split(argv, 0);
     if args.len != count || !intent(base, name, image, args, bound) { return false; }
     out = Manifest { bound, name, image, argv }; return true;
@@ -522,4 +520,120 @@ fn reconcile_pod(socket: const u8[:], body: const u8[:], wanted: bool, ms: i64, 
     var spec = Manifest { .. }; if !parse_pod(body, spec) { return 1; }
     let command = split(spec.argv, 0);
     return reconcile(socket, spec.pod, spec.name, spec.image, command, wanted, ms, out);
+}
+
+fn apply_step(socket: const u8[:], p: const Pod&, name: const u8[:], image: const u8[:], command: const u8[:][:], wanted: bool, ms: i64, current: Instance&) -> i64 {
+    let present = current.sandbox.id.len != 0;
+    let fd = net::connect_unix(socket); if fd <= 0 { return 2; }
+    var status = 0;
+    if wanted {
+        if !present { status = launch_isolated(fd, p, ms, current.sandbox); }
+        else if current.worker.phase == 0 { status = create_container(fd, current.sandbox, name, image, command, ms, current.worker); }
+        else { status = control(fd, "StartContainer", ms, current.worker); }
+    } else if current.worker.phase > 0 {
+        let created = current.worker.phase == 1;
+        let op = if current.worker.phase == 3 { "RemoveContainer" } else { "StopContainer" };
+        status = control(fd, op, ms, current.worker);
+        // A never-started container can remain CREATED after a successful stop.
+        if status == 0 && created {
+            let remove = net::connect_unix(socket); if remove <= 0 { return 2; }
+            status = control(remove, "RemoveContainer", ms, current.worker);
+        }
+    } else {
+        status = cleanup(fd, ms, current.sandbox);
+        if status == 0 {
+            let remove = net::connect_unix(socket); if remove <= 0 { return 2; }
+            status = cleanup(remove, ms, current.sandbox);
+        }
+    }
+    return status;
+}
+
+fn inventory(socket: const u8[:], p: const Pod&, ms: i64, s: State&, reply: u8[>..]&) -> i64 {
+    if socket.len < 2 || socket.len > 103 || socket[0] != 47 || contains(socket, 0) || p.binding.len != 64 || ms < 1 || ms > 60000 { return 1; }
+    reply.clear();
+    let a = list_rpc(socket, "ListPodSandbox", "", ms, reply); if a != 0 { return a; }
+    let b = pod_list(reply, p, s); if b != 0 { return b; }
+    if s.id.len > 0 {
+        var filter = str(""); field(filter, 26, s.id); var req = str(""); field(req, 10, filter);
+        reply.clear();
+        let c = list_rpc(socket, "ListContainers", req, ms, reply); if c != 0 { return c; }
+    }
+    return 0;
+}
+
+// CRI list order is unspecified. Validate every row before choosing any action.
+fn workload_list(raw: const u8[:], s: const State&, plan: const Plan&, out: Workload&) -> i64 {
+    if raw.len > 65530 || plan.count < 1 || plan.count > 8 || !valid(s.id) || s.pod.binding.len != 64 { return 1; }
+    if metadata(s.pod) != metadata(plan.pod) || s.pod.binding[..] != plan.pod.binding[..] { return 5; }
+    var fields: sb_pb::Field[>..] = []; var pos = 0;
+    if sb_pb::parse_message(raw, 0, fields, pos) != 0 { return 3; }
+    var result = Workload { sandbox: s, count: plan.count, .. };
+    for i in plan.count { result.items[i].sandbox = s; }
+    for f in fields {
+        if f.number != 1 { continue; }
+        if f.wire != 2 { return 3; }
+        var match_index = -1; var row = Instance { .. };
+        for i in plan.count {
+            let rc = worker_list(raw[f.start..f.stop], s, plan.specs[i].name, plan.specs[i].image, row);
+            if rc == 0 { match_index = i; break; }
+            if rc != 5 { return rc; }
+        }
+        if match_index < 0 || result.items[match_index].worker.id.len > 0 { return 5; }
+        for j in plan.count {
+            if result.items[j].worker.id[..] == row.worker.id[..] { return 5; }
+        }
+        result.items[match_index] = row;
+    }
+    out = result; return 0;
+}
+fn inspect_plan(socket: const u8[:], plan: const Plan&, ms: i64, out: Workload&) -> i64 {
+    if plan.count < 1 || plan.count > 8 { return 1; }
+    var reply = str(""); var s = State { .. };
+    let rc = inventory(socket, plan.pod, ms, s, reply); if rc != 0 { return rc; }
+    var next = Workload { count: plan.count, .. };
+    if s.id.len > 0 {
+        let parsed = workload_list(reply, s, plan, next); if parsed != 0 { return parsed; }
+        for i in plan.count {
+            if next.items[i].worker.phase != 3 { continue; }
+            next.items[i].worker.phase = 2;
+            let fd = net::connect_unix(socket); if fd <= 0 { return 2; }
+            let code = control(fd, "ContainerStatus", ms, next.items[i].worker);
+            if code != 0 { return code; }
+            if next.items[i].worker.phase != 3 { return 3; }
+        }
+    }
+    out = next; return 0;
+}
+// -1 means no action. The count sentinel selects the sandbox alone.
+fn select_step(state: const Workload&, wanted: bool) -> i64 {
+    if state.count < 1 || state.count > 8 { return -1; }
+    if state.sandbox.id.len == 0 { return if wanted { state.count } else { -1 }; }
+    if wanted && !state.sandbox.ready { return -1; }
+    for j in state.count {
+        let i = if wanted { j } else { state.count - j - 1 };
+        let phase = state.items[i].worker.phase;
+        if (wanted && phase < 2) || (!wanted && phase > 0) { return i; }
+    }
+    return if wanted { -1 } else { state.count };
+}
+fn reconcile_workload(socket: const u8[:], body: const u8[:], wanted: bool, ms: i64, out: Workload&) -> i64 {
+    var plan = Plan { .. }; if !parse_plan(body, plan) { return 1; }
+    var current = Workload { .. };
+    let rc = inspect_plan(socket, plan, ms, current); if rc != 0 { return rc; }
+    let slot = select_step(current, wanted);
+    if slot < 0 { out = current; return 0; }
+    let index = if slot == plan.count { 0 } else { slot };
+    let cmd = split(plan.specs[index].argv, 0);
+    var change = current.items[index];
+    let status = apply_step(socket, plan.pod, plan.specs[index].name, plan.specs[index].image, cmd, wanted, ms, change);
+    if status != 0 { return status; }
+    var observed = Workload { .. };
+    let check = inspect_plan(socket, plan, ms, observed); if check != 0 { return check; }
+    if change.sandbox.id[..] != observed.sandbox.id[..] { return 5; }
+    for i in plan.count {
+        let expected = if i == index { change.worker.id[..] } else { current.items[i].worker.id[..] };
+        if observed.items[i].worker.id[..] != expected { return 5; }
+    }
+    out = observed; return 0;
 }

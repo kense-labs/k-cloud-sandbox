@@ -10,6 +10,7 @@ fn response(peer: i64, body: const u8[:], denied: bool) {
 fn main() {
     image_calls();
     recovery();
+    multi();
     let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
     let pod = cloud_sandbox::Pod { "p", "u", "n", 0 }; var s = cloud_sandbox::State { .. };
     let methods = ["RunPodSandbox", "RunPodSandbox", "RunPodSandbox", "PodSandboxStatus", "PodSandboxStatus", "StopPodSandbox", "RemovePodSandbox", "RemovePodSandbox"];
@@ -115,4 +116,46 @@ fn recovery() {
     assert(cloud_sandbox::worker_list(list, state, spec.name, spec.image, out) == 5 && out.worker.id[..] == "c");
     assert(cloud_sandbox::reconcile_pod("", raw, false, 1000, out) == 1 && out.worker.id[..] == "c");
     print("Pod JSON, intent ownership, list truncation and ambiguity OK");
+}
+
+fn plan_body(count: i64, duplicate: bool, change: bool) -> u8[>..] {
+    var raw = str("{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"uid\":\"u\",\"name\":\"p\",\"namespace\":\"n\"},\"spec\":{\"restartPolicy\":\"Never\",\"containers\":[");
+    for i in count {
+        if i != 0 { raw.push(44); }
+        raw.append(str("{\"name\":\"c", if duplicate { 0 } else { i }, "\",\"image\":\"app:1\",\"imagePullPolicy\":\"Never\",\"command\":[\"/app\",\"", if change && i == count - 1 { "b" } else { "a" }, "\"]}"));
+    }
+    raw.append("]}}"); return raw;
+}
+fn multi() {
+    var plan = cloud_sandbox::Plan { .. }; var single = cloud_sandbox::Manifest { .. };
+    for count in 1..9 {
+        let raw = plan_body(count, false, false);
+        assert(cloud_sandbox::parse_plan(raw, plan) && plan.count == count);
+        assert(cloud_sandbox::parse_pod(raw, single) == (count == 1));
+        if count == 1 { assert(plan.pod.binding[..] == single.pod.binding[..]); }
+        let before = str(plan.pod.binding);
+        assert(cloud_sandbox::parse_plan(plan_body(count, false, true), plan) && before[..] != plan.pod.binding[..]);
+    }
+    let saved = str(plan.pod.binding);
+    assert(!cloud_sandbox::parse_plan(plan_body(9, false, false), plan));
+    assert(!cloud_sandbox::parse_plan(plan_body(2, true, false), plan));
+    assert(!cloud_sandbox::parse_plan(plan_body(0, false, false), plan));
+    assert(plan.count == 8 && plan.pod.binding[..] == saved[..]);
+    let s = cloud_sandbox::State { plan.pod, "s", true, false };
+    var raw = str("");
+    for j in 8 {
+        let id = 7 - j;
+        var row = str(""); cloud_sandbox::field(row, 10, str("id", id)); cloud_sandbox::field(row, 18, "s");
+        var meta = str(""); cloud_sandbox::field(meta, 10, str("c", id)); cloud_sandbox::field(row, 26, meta);
+        row.append("\x22\x07\x0a\x05app:1\x30\x01\x38\x01\x52\x01x");
+        cloud_sandbox::annotate(row, 74, plan.pod.binding);
+        cloud_sandbox::field(raw, 10, row);
+    }
+    var group = cloud_sandbox::Workload { .. };
+    assert(cloud_sandbox::workload_list(raw, s, plan, group) == 0 && group.count == 8);
+    for i in 8 { assert(group.items[i].worker.id[..] == str("id", i)[..]); }
+    assert(cloud_sandbox::select_step(group, true) == -1 && cloud_sandbox::select_step(group, false) == 7);
+    raw.pop();
+    assert(cloud_sandbox::workload_list(raw, s, plan, group) != 0 && group.items[0].worker.id[..] == "id0");
+    print("1..8 container manifests, ordered recovery, duplicate names and truncation OK");
 }

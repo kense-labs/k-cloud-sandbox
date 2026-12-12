@@ -43,6 +43,8 @@ fn main() { var k = 0;
     for i in image_count { image_case(i); }
     for i in 256 { sandbox_case(i); } for i in 256 { worker_case(i); }
     for i in 128 { manifest_case(i); }
+    for i in 1024 { group_case(i); }
+    for i in 384 { step_case(i); }
 }
 
 fn image_case(i: i64) {
@@ -185,4 +187,64 @@ fn manifest_case(i: i64) {
     let want = kind == 0 && command < 2 && (mode == 0 || mode == 15);
     let post = if !want { out.name[..] == "old" } else { out.pod.uid[..] == "u" && out.pod.binding.len == 64 && out.name[..] == "w" && out.image[..] == "app:1" && out.argv[..] == (if command == 0 { "/app" } else { "/app\0x" }) };
     law(1778 + i, want, ok, post);
+}
+
+fn add_row(raw: u8[>..]&, id: u8, name: u8, phase: i64, key: const u8[:], mode: i64) {
+    var body = str("\x0a\x01c\x12\x01s\x1a\x03\x0a\x01w\x22\x03\x0a\x01i\x38\x01\x52\x01x");
+    body[2] = id; body[10] = name;
+    if mode == 6 { body[5] = 121; }
+    if mode == 7 { body[15] = 122; }
+    if mode == 8 { body[17] = 0; }
+    if mode == 9 { body.append("\x52\x01q"); }
+    body.push(48); body.push((phase - 1) as u8);
+    if mode != 10 { stamp(74, if mode == 11 { "mismatch" } else { key }, body); }
+    envelope(10, body, raw);
+}
+fn group_case(i: i64) {
+    let phases = [i % 4, i / 4 % 4, i / 16 % 4]; let mode = i / 64;
+    let key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let p = cloud_sandbox::Pod { "p", "u", "n", 0, key }; let s = cloud_sandbox::State { p, "s", true, false };
+    var plan = cloud_sandbox::Plan { pod: p, count: 3, .. };
+    let names = ["a", "b", "c"]; let ids = ["x", "y", "z"];
+    var raw = str("");
+    for j in 3 {
+        plan.specs[j].name = names[j]; plan.specs[j].image = "i";
+        let k = if mode == 1 { 2 - j } else if mode == 2 { (j + 1) % 3 } else { j };
+        if phases[k] > 0 { add_row(raw, ids[k][0], names[k][0], phases[k], key, 0); }
+    }
+    if mode == 3 { add_row(raw, 113, 100, 2, key, mode); }
+    if mode == 4 || mode == 5 {
+        raw.clear();
+        add_row(raw, 120, 97, 1, key, 0);
+        add_row(raw, if mode == 4 { 120 } else { 121 }, if mode == 4 { 98 } else { 97 }, 2, key, 0);
+    }
+    if mode >= 6 && mode <= 11 { add_row(raw, 114, 97, 1, key, mode); }
+    if mode == 12 { raw.append("\x0a\x02\x01"); }
+    if mode == 13 { raw.append("\x08\0"); }
+    if mode == 14 { plan.pod.uid = "other"; }
+    if mode == 15 { plan.pod.binding = "other"; }
+    var out = cloud_sandbox::Workload { .. }; out.sandbox.id = "old"; out.items[0].worker.id = "preserved";
+    let ok = cloud_sandbox::workload_list(raw, s, plan, out) == 0; let want = mode < 3;
+    var post = out.sandbox.id[..] == "old" && out.count == 0 && out.items[0].worker.id[..] == "preserved";
+    if want {
+        post = out.sandbox.id[..] == "s" && out.count == 3;
+        for j in 3 {
+            let c = out.items[j].worker;
+            post = post && c.phase == phases[j] && c.id[..] == (if phases[j] == 0 { "" } else { ids[j] });
+            if phases[j] > 0 { post = post && c.sandbox[..] == "s" && c.name[..] == names[j] && out.items[j].image_id[..] == "x"; }
+        }
+    }
+    law(1906 + i, want, ok, post);
+}
+fn step_case(i: i64) {
+    let a = i % 4; let b = i / 4 % 4; let c = i / 16 % 4;
+    let mode = i / 64 % 3; let desired = i < 192;
+    var w = cloud_sandbox::Workload { count: 3, .. };
+    if mode > 0 { w.sandbox.id = "s"; w.sandbox.ready = mode == 2; }
+    w.items[0].worker.phase = a; w.items[1].worker.phase = b; w.items[2].worker.phase = c;
+    let create = if mode == 0 { 3 } else if mode == 1 { -1 } else if a <= 1 { 0 } else if b <= 1 { 1 } else if c <= 1 { 2 } else { -1 };
+    let remove = if mode == 0 { -1 } else if c != 0 { 2 } else if b != 0 { 1 } else if a != 0 { 0 } else { 3 };
+    let expected = if desired { create } else { remove };
+    let actual = cloud_sandbox::select_step(w, desired);
+    law(2930 + i, expected >= 0, actual >= 0, actual == expected);
 }
