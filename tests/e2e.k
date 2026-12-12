@@ -8,6 +8,7 @@ fn response(peer: i64, body: const u8[:], denied: bool) {
     assert(net::write_all(peer, wire));
 }
 fn main() {
+    image_calls();
     let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
     let pod = cloud_sandbox::Pod { "p", "u", "n", 0 }; var s = cloud_sandbox::State { .. };
     let methods = ["RunPodSandbox", "RunPodSandbox", "RunPodSandbox", "PodSandboxStatus", "PodSandboxStatus", "StopPodSandbox", "RemovePodSandbox", "RemovePodSandbox"];
@@ -56,4 +57,31 @@ fn addresses(l: i64) {
         var req = str(""); while net::read(peer, req, 2048) > 0 {}
         assert(find(req, "/runtime.v1.RuntimeService/PodSandboxStatus") >= 0 && find(req, "\x0a\x01s") >= 0);
     }
+}
+
+fn image_calls() {
+    let l = net::listen_tcp("127.0.0.1", 0); assert(l > 0); defer net::close(l);
+    var s = cloud_sandbox::Image { .. };
+    let methods = ["ImageStatus", "PullImage", "PullImage", "ImageStatus", "ImageStatus", "RemoveImage", "RemoveImage", "ImageStatus", "ImageStatus"];
+    let expected = [0, 4, 0, 3, 0, 3, 0, 3, 0]; let phases = [1, 1, 2, 2, 3, 3, 4, 4, 1];
+    let found = "\x0a\x0c\x0a\x01x\x12\x05app:1\x20\x08";
+    for i in 9 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000); let peer = net::accept(l, 1000);
+        assert(fd > 0 && peer > 0 && net::set_timeout(peer, 1000, 1000)); defer net::close(peer);
+        let body = if i == 2 { "\x0a\x01x" } else if i == 3 { "\x0a\x0c\x0a\x01y\x12\x05app:1\x20\x08" } else if i == 4 || i == 7 { found } else if i == 5 { "bad" } else { "" };
+        response(peer, body, i == 1);
+        assert(cloud_sandbox::image_rpc(fd, methods[i], "app:1", 1000, s) == expected[i] && s.phase == phases[i]);
+        var req = str(""); loop { let count = net::read(peer, req, 2048); assert(count >= 0); if count == 0 { break; } }
+        assert(find(req, str("/runtime.v1.ImageService/", methods[i])) >= 0 && find(req, "\x0a\x07\x0a\x05app:1") >= 0);
+    }
+    assert(!cloud_sandbox::image_allowed("PullImage", "app:2", s));
+    assert(cloud_sandbox::image_reply("ImageStatus", "app:1", found, s) == 0 && s.size == 8);
+    assert(!cloud_sandbox::image_allowed("PullImage", "app:1", s));
+    s.pinned = true; assert(!cloud_sandbox::image_allowed("RemoveImage", "app:1", s));
+    let digest = "app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    var inner = str("\x0a\x01z\x20\x01"); cloud_sandbox::field(inner, 26, digest);
+    var wire = str(""); cloud_sandbox::field(wire, 10, inner);
+    var pinned = cloud_sandbox::Image { .. };
+    assert(cloud_sandbox::image_reply("ImageStatus", digest, wire, pinned) == 0 && pinned.id[..] == "z");
+    var blank = cloud_sandbox::Image { .. }; assert(!cloud_sandbox::image_allowed("ImageStatus", "../unsafe", blank));
 }

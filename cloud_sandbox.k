@@ -4,6 +4,7 @@ import net;
 import .internal.sb_rpc;
 import .internal.sb_pb;
 import .internal.sb_ip;
+import .internal.sb_reference;
 struct Pod { name: u8[..63] = "", uid: u8[..128] = "", space: u8[..63] = "", attempt: i64 = 0, }
 struct State { pod: Pod = Pod { .. }, id: u8[..128] = "", ready: bool = false, stopped: bool = false, }
 fn sandbox_diagnostic(rc: i64) -> const u8[:] {
@@ -184,4 +185,89 @@ fn network_status(fd: i64, s: const State&, ms: i64, out: Network&) -> i64 {
     let rc = exchange(fd, "PodSandboxStatus", req, ms, reply);
     if rc != 0 { return rc; }
     return network_reply(reply, s, out);
+}
+
+// 0 unknown, 1 absent, 2 pulled (await matching status), 3 ready, 4 removal pending.
+struct Image { name: u8[..512] = "", id: u8[..512] = "", size: u64 = 0, phase: i64 = 0, pinned: bool = false }
+fn image_id(text: const u8[:]) -> bool {
+    if text.len == 0 || text.len > 512 { return false; }
+    for ch in text { if ch <= 32 || ch >= 127 { return false; } }
+    return true;
+}
+fn image_allowed(method: const u8[:], name: const u8[:], s: const Image&) -> bool {
+    var key = str(""); var parts = sb_reference::Parts { .. };
+    if sb_reference::parse_reference(name, false, key, parts) != 0 || s.phase < 0 || s.phase > 4 { return false; }
+    if s.phase == 0 { return s.name.len == 0 && s.id.len == 0 && s.size == 0 && !s.pinned && method == "ImageStatus"; }
+    if name != s.name[..] || (s.phase < 3 && (s.pinned || s.size != 0)) || (s.phase >= 3 && s.size == 0) { return false; }
+    if s.phase == 1 { if s.id.len != 0 { return false; } } else if !image_id(s.id) { return false; }
+    return method == "ImageStatus" || (method == "PullImage" && s.phase == 1) || (method == "RemoveImage" && s.phase == 3 && !s.pinned);
+}
+fn image_reply(method: const u8[:], name: const u8[:], raw: const u8[:], s: Image&) -> i64 {
+    if !image_allowed(method, name, s) || raw.len > 65530 { return 1; }
+    if method == "RemoveImage" {
+        if raw.len != 0 { return 3; }
+        s.phase = 4; return 0;
+    }
+    if method == "PullImage" {
+        var id = str(""); if !payload(raw, id) || !image_id(id) { return 3; }
+        s.id = id; s.phase = 2; return 0;
+    }
+    var fs: sb_pb::Field[>..] = []; var pos = 0;
+    if sb_pb::parse_message(raw, 0, fs, pos) != 0 { return 3; }
+    var candidate = Image { name: name, phase: 1, .. };
+    var normalized = str(""); var parts = sb_reference::Parts { .. };
+    if sb_reference::parse_reference(name, false, normalized, parts) != 0 { return 1; }
+    for f in fs {
+        if f.number != 1 { continue; }
+        if f.wire != 2 || candidate.phase != 1 || s.phase == 4 { return 3; }
+        let body = raw[f.payload..f.stop]; var inner: sb_pb::Field[>..] = [];
+        if sb_pb::parse_message(body, 0, inner, pos) != 0 { return 3; }
+        var matched = false; var pin = false;
+        for p in inner {
+            let data = body[p.payload..p.stop];
+            if p.number == 1 {
+                if p.wire != 2 || candidate.id.len != 0 || !image_id(data) { return 3; }
+                candidate.id = data;
+            } else if p.number == 2 || p.number == 3 {
+                var actual = str(""); var parsed = sb_reference::Parts { .. };
+                if p.wire != 2 || sb_reference::parse_reference(data, p.number == 2, actual, parsed) != 0 || (p.number == 3) != (parsed.digest_start != 0) { return 3; }
+                if actual == normalized { matched = true; }
+            } else if p.number == 4 {
+                if p.wire != 0 || candidate.size != 0 || p.bits == 0 { return 3; }
+                candidate.size = p.bits;
+            } else if p.number == 8 {
+                if p.wire != 0 || pin || p.bits > 1 { return 3; }
+                pin = true; candidate.pinned = p.bits == 1;
+            }
+        }
+        if !matched || candidate.id.len == 0 || candidate.size == 0 { return 3; }
+        if s.phase == 2 && candidate.id[..] != s.id[..] { return 3; }
+        candidate.phase = 3;
+    }
+    if candidate.phase == 1 && s.phase == 2 { return 3; }
+    s = candidate; return 0;
+}
+fn image_rpc(fd: i64, method: const u8[:], name: const u8[:], ms: i64, s: Image&) -> i64 {
+    if fd <= 0 { return 1; } defer net::close(fd);
+    if ms < 1 || ms > 60000 || !image_allowed(method, name, s) { return 1; }
+    var spec = str(""); field(spec, 10, name); var req = str(""); field(req, 10, spec);
+    var reply = str(""); var status = -1;
+    let rc = sb_rpc::unary(fd, str("/runtime.v1.ImageService/", method), req, 65530, ms, reply, status);
+    if status > 0 { return 4; }
+    if rc != 0 || status != 0 { return 2; }
+    return image_reply(method, name, reply, s);
+}
+
+// Poll first on every invocation, including after an ambiguous pull.
+// Preserve the last confirmed phase if a later RPC fails.
+fn ensure_image(socket: const u8[:], name: const u8[:], ms: i64, s: Image&) -> i64 {
+    if socket.len < 2 || socket.len > 103 || socket[0] != 47 || contains(socket, 0) || ms < 1 || ms > 60000 || s.phase == 4 || !image_allowed("ImageStatus", name, s) { return 1; }
+    for step in 3 {
+        let fd = net::connect_unix(socket); if fd <= 0 { return 2; }
+        let method = if step == 1 { "PullImage" } else { "ImageStatus" };
+        let rc = image_rpc(fd, method, name, ms, s);
+        if rc != 0 { return rc; }
+        if s.phase == 3 { return 0; }
+    }
+    return 3;
 }
