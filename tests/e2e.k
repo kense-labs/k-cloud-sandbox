@@ -134,6 +134,12 @@ fn multi() {
         assert(cloud_sandbox::parse_pod(raw, single) == (count == 1));
         if count == 1 { assert(plan.pod.binding[..] == single.pod.binding[..]); }
         let before = str(plan.pod.binding);
+        var isolated = cloud_sandbox::Plan { .. };
+        assert(cloud_sandbox::parse_plan(raw, isolated, true) && isolated.pod.grouped && isolated.pod.binding[..] != before[..]);
+        assert(cloud_sandbox::group_path(isolated.pod) == "/kubepods/besteffort/podu");
+        for j in count { assert(isolated.specs[j].pod.grouped && isolated.specs[j].pod.binding[..] != plan.specs[j].pod.binding[..]); }
+        assert(find(cloud_sandbox::pod_config(isolated.pod), "/kubepods/besteffort/podu") >= 0);
+        assert(find(cloud_sandbox::pod_config(plan.pod), "/kubepods/") < 0);
         assert(cloud_sandbox::parse_plan(plan_body(count, false, true), plan) && before[..] != plan.pod.binding[..]);
     }
     let saved = str(plan.pod.binding);

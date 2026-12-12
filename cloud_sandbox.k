@@ -7,7 +7,7 @@ import .internal.sb_pb;
 import .internal.sb_ip;
 import .internal.sb_reference;
 import .internal.sb_hash;
-struct Pod { name: u8[..63] = "", uid: u8[..128] = "", space: u8[..63] = "", attempt: i64 = 0, binding: u8[..64] = "", }
+struct Pod { name: u8[..63] = "", uid: u8[..128] = "", space: u8[..63] = "", attempt: i64 = 0, binding: u8[..64] = "", grouped: bool = false, }
 struct State { pod: Pod = Pod { .. }, id: u8[..128] = "", ready: bool = false, stopped: bool = false, }
 fn sandbox_diagnostic(rc: i64) -> const u8[:] {
     if rc == 0 { return "ok"; } if rc == 1 { return "invalid transition or metadata"; } if rc == 2 { return "RPC outcome unknown, reconcile"; } if rc == 3 { return "invalid runtime reply"; } if rc == 5 { return "workload identity conflict"; } return "runtime refused";
@@ -60,7 +60,7 @@ fn launch_isolated(fd: i64, p: const Pod&, ms: i64, s: State&) -> i64 {
     if ms < 1 || ms > 60000 || !valid(p.name) || !valid(p.uid) || !valid(p.space) || p.attempt < 0 || p.attempt > 4294967295 || s.stopped { return 1; }
     var req = str(""); var reply = str("");
     if s.id.len > 0 {
-        if p.binding[..] != s.pod.binding[..] || metadata(p) != metadata(s.pod) { return 1; } field(req, 10, s.id);
+        if p.grouped != s.pod.grouped || p.binding[..] != s.pod.binding[..] || metadata(p) != metadata(s.pod) { return 1; } field(req, 10, s.id);
         let rc = exchange(fd, "PodSandboxStatus", req, ms, reply); if rc != 0 { return rc; } return observe(reply, s);
     }
     field(req, 10, pod_config(p));
@@ -76,18 +76,25 @@ fn cleanup(fd: i64, ms: i64, s: State&) -> i64 {
     if s.stopped { s = State { .. }; } else { s.stopped = true; s.ready = false; } return 0;
 }
 
+fn group_path(p: const Pod&) -> u8[>..] {
+    if !p.grouped || !valid(p.uid) { return str(""); }
+    return str("/kubepods/besteffort/pod", p.uid);
+}
 fn pod_config(p: const Pod&) -> u8[>..] {
     var config = str(""); field(config, 10, metadata(p)); field(config, 18, p.name);
     field(config, 26, str("/var/log/pods/", p.space, "_", p.name, "_", p.uid));
     annotate(config, 58, p.binding);
     // Linux security_context.namespace_options with POD for network, PID and IPC.
-    field(config, 66, "\x12\x02\x0a\x00"); return config;
+    var linux = str("");
+    if p.grouped { field(linux, 10, group_path(p)); }
+    linux.append("\x12\x02\x0a\x00");
+    field(config, 66, linux); return config;
 }
 struct Container { sandbox: u8[..128] = "", id: u8[..128] = "", name: u8[..63] = "", phase: i64 = 0, exit_code: i64 = -1, }
 // Local phases: 0 absent, 1 created, 2 running, 3 exited, 4 stopped.
 fn create_container(fd: i64, s: const State&, name: const u8[:], image: const u8[:], command: const u8[:][:], ms: i64, c: Container&) -> i64 {
     if fd <= 0 { return 1; } defer net::close(fd);
-    if !s.ready || s.stopped || s.id.len == 0 || c.id.len != 0 || ms < 1 || ms > 60000 || name.len > 63 || !valid(name) || image.len == 0 || image.len > 512 || command.len > 64 { return 1; }
+    if (s.pod.grouped && !valid(s.pod.uid)) || !s.ready || s.stopped || s.id.len == 0 || c.id.len != 0 || ms < 1 || ms > 60000 || name.len > 63 || !valid(name) || image.len == 0 || image.len > 512 || command.len > 64 { return 1; }
     for ch in image { if ch <= 32 || ch >= 127 { return 1; } }
     var m = str(""); field(m, 10, name); var spec = str(""); field(spec, 10, image);
     var config = str(""); field(config, 10, m); field(config, 18, spec);
@@ -294,6 +301,7 @@ fn intent(p: const Pod&, name: const u8[:], image: const u8[:], command: const u
         field(data, 58, arg);
         if data.len > 12000 { return false; }
     }
+    if p.grouped { field(data, 66, group_path(p)); }
     let key = sb_hash::sha256_hex(data);
     if p.binding.len > 0 && p.binding[..] != key[..] { return false; }
     out = p; out.binding = key; return true;
@@ -462,7 +470,7 @@ fn parse_pod(body: const u8[:], out: Manifest&) -> bool {
     if !parse_plan(body, plan) || plan.count != 1 { return false; }
     out = plan.specs[0]; return true;
 }
-fn parse_plan(body: const u8[:], out: Plan&) -> bool {
+fn parse_plan(body: const u8[:], out: Plan&, grouped: bool = false) -> bool {
     if body.len == 0 || body.len > 32768 { return false; }
     var nodes: json::Node[>..] = []; var decoded = str("");
     let root, err = json::parse(body, nodes, decoded);
@@ -478,7 +486,7 @@ fn parse_plan(body: const u8[:], out: Plan&) -> bool {
     if !a || !b || !c || !d || ns.len > 63 || pod.len > 63 || uid.len > 128 || policy != "Never" { return false; }
     let list = json::member(spec, "containers"); guard list else { return false; }
     match list.val { Arr => {}, _ => { return false; }, }
-    let base = Pod { pod, uid, ns, 0, .. };
+    let base = Pod { pod, uid, ns, 0, "", grouped };
     var plan = Plan { pod: base, .. };
     var keys = str("kense.io/pod/v1");
     var child = list.first;
@@ -565,7 +573,7 @@ fn inventory(socket: const u8[:], p: const Pod&, ms: i64, s: State&, reply: u8[>
 // CRI list order is unspecified. Validate every row before choosing any action.
 fn workload_list(raw: const u8[:], s: const State&, plan: const Plan&, out: Workload&) -> i64 {
     if raw.len > 65530 || plan.count < 1 || plan.count > 8 || !valid(s.id) || s.pod.binding.len != 64 { return 1; }
-    if metadata(s.pod) != metadata(plan.pod) || s.pod.binding[..] != plan.pod.binding[..] { return 5; }
+    if s.pod.grouped != plan.pod.grouped || metadata(s.pod) != metadata(plan.pod) || s.pod.binding[..] != plan.pod.binding[..] { return 5; }
     var fields: sb_pb::Field[>..] = []; var pos = 0;
     if sb_pb::parse_message(raw, 0, fields, pos) != 0 { return 3; }
     var result = Workload { sandbox: s, count: plan.count, .. };
@@ -617,8 +625,8 @@ fn select_step(state: const Workload&, wanted: bool) -> i64 {
     }
     return if wanted { -1 } else { state.count };
 }
-fn reconcile_workload(socket: const u8[:], body: const u8[:], wanted: bool, ms: i64, out: Workload&) -> i64 {
-    var plan = Plan { .. }; if !parse_plan(body, plan) { return 1; }
+fn reconcile_workload(socket: const u8[:], body: const u8[:], wanted: bool, ms: i64, out: Workload&, grouped: bool = false) -> i64 {
+    var plan = Plan { .. }; if !parse_plan(body, plan, grouped) { return 1; }
     var current = Workload { .. };
     let rc = inspect_plan(socket, plan, ms, current); if rc != 0 { return rc; }
     let slot = select_step(current, wanted);

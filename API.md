@@ -56,3 +56,9 @@ Workload.count 是声明的容器数。items 按声明顺序保存各容器，wo
 - 删除时以相反顺序逐个停止和移除，确认无剩余容器后清理沙箱。变更后重新查询，要求本次目标及其余容器 ID 均符合预期。
 - select_step 返回 0 至 count 减一的容器索引、count 表示操作沙箱，或 -1 表示无需操作或等待就绪。返回 0 的协调调用只表示本轮成功。按 UID 串行驱动，删除时仍须提供原声明。
 - 未支持 initContainers、容器依赖和探针、自动重启、在线更新、并发写入或调用中断时的原子性。列表检查和后续 RPC 没有跨请求锁。
+
+## BestEffort 资源组
+
+parse_plan 和 reconcile_workload 的可选末参数 grouped 默认为 false。设为 true 时，当前无资源声明的 Pod 使用 /kubepods/besteffort/pod 加原始 UID 作为 Linux cgroup_parent。group_path(pod) 返回该路径，关闭分组或 UID 非法时返回空串。路径由库推导，不能从清单指定任意宿主路径。
+
+创建沙箱和业务容器使用相同配置。父目录包含在每个容器的意图摘要中。恢复、重放和删除必须沿用原有分组设置，否则按身份冲突处理。只适用于具备相应权限的 cgroupfs 运行时。父组创建与回收依赖运行时及调用环境，不配置资源限额、委派或 systemd slice。

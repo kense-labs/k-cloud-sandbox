@@ -45,6 +45,7 @@ fn main() { var k = 0;
     for i in 128 { manifest_case(i); }
     for i in 1024 { group_case(i); }
     for i in 384 { step_case(i); }
+    cgroup_cases();
 }
 
 fn image_case(i: i64) {
@@ -247,4 +248,33 @@ fn step_case(i: i64) {
     let expected = if desired { create } else { remove };
     let actual = cloud_sandbox::select_step(w, desired);
     law(2930 + i, expected >= 0, actual >= 0, actual == expected);
+}
+
+fn cgroup_cases() {
+    let uids = ["u", "x-y", "a0123456789", "12345678-abcd-0123-abcd-0123456789ab", "", "-a", "a/", "../p"];
+    var index = 3314;
+    for i in uids.len { for active in 2 { for saved in 3 { for attempt in [0, 1, 4294967295, 4294967296] {
+        let uid = uids[i];
+        var input = cloud_sandbox::Pod { "p", uid, "n", attempt, "", active == 1 };
+        var prior = input; prior.grouped = saved == 2;
+        var original = cloud_sandbox::Pod { .. };
+        let valid = i < 4 && attempt <= 4294967295;
+        let ready = cloud_sandbox::intent(prior, "w", "app:1", ["/app"], original);
+        if saved != 0 { input.binding = original.binding; }
+        var result = cloud_sandbox::Pod { name: "old", .. };
+        let ok = cloud_sandbox::intent(input, "w", "app:1", ["/app"], result);
+        let want = valid && (saved == 0 || saved == active + 1);
+        var post = result.name[..] == "old" && result.binding.len == 0;
+        if ok {
+            let config = cloud_sandbox::pod_config(result);
+            let path = str("/kubepods/besteffort/pod", uid);
+            var tail = str("");
+            if active == 1 {
+                tail.push(66); tail.push((path.len + 6) as u8); tail.push(10); tail.push(path.len as u8); tail.append(path);
+            } else { tail.append("\x42\x04"); }
+            tail.append("\x12\x02\x0a\0");
+            post = result.grouped == (active == 1) && result.binding.len == 64 && ends_with(config, tail) && ((find(config, path) >= 0) == (active == 1));
+        }
+        law(index, want, ok, post && ready == valid); index += 1;
+    } } } }
 }
