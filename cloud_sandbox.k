@@ -3,6 +3,7 @@ import std;
 import net;
 import .internal.sb_rpc;
 import .internal.sb_pb;
+import .internal.sb_ip;
 struct Pod { name: u8[..63] = "", uid: u8[..128] = "", space: u8[..63] = "", attempt: i64 = 0, }
 struct State { pod: Pod = Pod { .. }, id: u8[..128] = "", ready: bool = false, stopped: bool = false, }
 fn sandbox_diagnostic(rc: i64) -> const u8[:] {
@@ -128,4 +129,59 @@ fn container_meta(data: const u8[:], name: const u8[:]) -> bool {
         if f.number == 2 { if attempt || f.wire != 0 || f.bits != 0 { return false; } attempt = true; }
     }
     return seen;
+}
+
+// The primary IP is always present on success. A second address must be
+// from the other family. Raw bytes are retained for comparison with DNS.
+struct Address { text: u8[..45] = "", bytes: u8[16] = [0; 16], size: i64 = 0 }
+struct Network { primary: Address = Address { .. }, secondary: Address = Address { .. } }
+fn parse_address(text: const u8[:], out: Address&) -> bool {
+    if text.len == 0 || text.len > 45 { return false; }
+    var parsed = Address { .. };
+    let n = sb_ip::parse(text, parsed.bytes);
+    if n == 0 { return false; }
+    if n == 4 {
+        let first = parsed.bytes[0]; if first == 0 || first == 127 || first >= 224 { return false; }
+    } else {
+        if parsed.bytes[0] == 255 { return false; }
+        var zero = true; for j in 15 { if parsed.bytes[j] != 0 { zero = false; } }
+        if zero && parsed.bytes[15] <= 1 { return false; }
+        if sb_ip::contains_ip("::ffff:0:0/96", text) { return false; }
+    }
+    parsed.text = text; parsed.size = n; out = parsed; return true;
+}
+fn network_reply(raw: const u8[:], s: const State&, out: Network&) -> i64 {
+    var checked = s;
+    let rc = observe(raw, checked);
+    if rc != 0 { return rc; }
+    if !checked.ready { return 3; }
+    var status = str(""); if !payload(raw, status) { return 3; }
+    var fields: sb_pb::Field[>..] = []; var pos = 0;
+    if sb_pb::parse_message(status, 0, fields, pos) != 0 { return 3; }
+    var found = false; var candidate = Network { .. };
+    for f in fields {
+        if f.number != 5 { continue; }
+        if found || f.wire != 2 { return 3; } found = true;
+        let data = status[f.payload..f.stop]; var ips: sb_pb::Field[>..] = []; pos = 0;
+        if sb_pb::parse_message(data, 0, ips, pos) != 0 { return 3; }
+        for ip in ips {
+            if ip.number == 1 {
+                if ip.wire != 2 || candidate.primary.size != 0 || !parse_address(data[ip.payload..ip.stop], candidate.primary) { return 3; }
+            }
+            if ip.number == 2 {
+                var text = str("");
+                if ip.wire != 2 || candidate.secondary.size != 0 || !payload(data[ip.payload..ip.stop], text) || !parse_address(text, candidate.secondary) { return 3; }
+            }
+        }
+    }
+    if candidate.primary.size == 0 || candidate.primary.size == candidate.secondary.size { return 3; }
+    out = candidate; return 0;
+}
+fn network_status(fd: i64, s: const State&, ms: i64, out: Network&) -> i64 {
+    if fd <= 0 { return 1; } defer net::close(fd);
+    if s.id.len == 0 || s.stopped || ms < 1 || ms > 60000 { return 1; }
+    var req = str(""); field(req, 10, s.id); var reply = str("");
+    let rc = exchange(fd, "PodSandboxStatus", req, ms, reply);
+    if rc != 0 { return rc; }
+    return network_reply(reply, s, out);
 }

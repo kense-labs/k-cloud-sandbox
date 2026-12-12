@@ -21,7 +21,7 @@ fn main() {
         assert(find(req, str("/runtime.v1.RuntimeService/", methods[i])) >= 0);
         if i < 3 { assert(find(req, "/var/log/pods/n_p_u") >= 0 && find(req, "\x42\x04\x12\x02\x0a\x00") >= 0); } else { assert(find(req, "\x0a\x01s") >= 0); }
     }
-    assert(cloud_sandbox::sandbox_diagnostic(4) == "runtime refused"); workload(l); print("E2E OK");
+    assert(cloud_sandbox::sandbox_diagnostic(4) == "runtime refused"); workload(l); addresses(l); print("E2E OK");
 }
 fn workload(l: i64) {
     let s = cloud_sandbox::State { cloud_sandbox::Pod { "p", "u", "n", 0 }, "s", true, false }; var c = cloud_sandbox::Container { .. };
@@ -36,5 +36,24 @@ fn workload(l: i64) {
         var req = str(""); loop { let n = net::read(peer, req, 2048); assert(n >= 0); if n == 0 { break; } }
         assert(find(req, str("/runtime.v1.RuntimeService/", methods[i])) >= 0);
         if i == 0 { assert(find(req, "local/app:1") >= 0 && find(req, "w.log") >= 0 && find(req, "/app") >= 0); }
+    }
+}
+fn addresses(l: i64) {
+    let s = cloud_sandbox::State { cloud_sandbox::Pod { "p", "u", "n", 0 }, "s", true, false };
+    var result = cloud_sandbox::Network { .. };
+    for i in 5 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000); let peer = net::accept(l, 1000);
+        assert(fd > 0 && peer > 0 && net::set_timeout(peer, 1000, 1000)); defer net::close(peer);
+        let a = "\x0a\x0910.45.0.2"; let b = "\x12\x09\x0a\x07fd00::2";
+        let network = str(a, if i == 1 { a } else if i == 2 { "\x12\x08\x0a" } else if i == 4 { "" } else { b });
+        var payload = str("\x0a\x01s\x12\x09\x0a\x01p\x12\x01u\x1a\x01n\x2a");
+        payload.push(network.len as u8); payload.append(network);
+        var raw = str("\x0a"); raw.push(payload.len as u8); raw.append(payload);
+        response(peer, raw, i == 3);
+        let rc = cloud_sandbox::network_status(fd, s, 1000, result);
+        assert(rc == (if i == 3 { 4 } else if i == 0 || i == 4 { 0 } else { 3 }));
+        assert(result.primary.text[..] == "10.45.0.2" && result.secondary.text[..] == (if i == 4 { "" } else { "fd00::2" }));
+        var req = str(""); while net::read(peer, req, 2048) > 0 {}
+        assert(find(req, "/runtime.v1.RuntimeService/PodSandboxStatus") >= 0 && find(req, "\x0a\x01s") >= 0);
     }
 }
