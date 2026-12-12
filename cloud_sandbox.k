@@ -59,10 +59,7 @@ fn launch_isolated(fd: i64, p: const Pod&, ms: i64, s: State&) -> i64 {
         if metadata(p) != metadata(s.pod) { return 1; } field(req, 10, s.id);
         let rc = exchange(fd, "PodSandboxStatus", req, ms, reply); if rc != 0 { return rc; } return observe(reply, s);
     }
-    var config = str(""); field(config, 10, metadata(p)); field(config, 18, p.name);
-    field(config, 26, str("/var/log/pods/", p.space, "_", p.name, "_", p.uid));
-    // Linux security_context.namespace_options with POD for network, PID and IPC.
-    field(config, 66, "\x12\x02\x0a\x00"); field(req, 10, config);
+    field(req, 10, pod_config(p));
     let rc = exchange(fd, "RunPodSandbox", req, ms, reply); if rc != 0 { return rc; }
     var id = str(""); if !payload(reply, id) || id.len > 128 || !valid(id) { return 3; }
     s = State { p, id, false, false }; return 0;
@@ -73,4 +70,62 @@ fn cleanup(fd: i64, ms: i64, s: State&) -> i64 {
     let rc = exchange(fd, if s.stopped { "RemovePodSandbox" } else { "StopPodSandbox" }, req, ms, reply);
     if rc != 0 { return rc; } if reply.len != 0 { return 3; }
     if s.stopped { s = State { .. }; } else { s.stopped = true; s.ready = false; } return 0;
+}
+
+fn pod_config(p: const Pod&) -> u8[>..] {
+    var config = str(""); field(config, 10, metadata(p)); field(config, 18, p.name);
+    field(config, 26, str("/var/log/pods/", p.space, "_", p.name, "_", p.uid));
+    // Linux security_context.namespace_options with POD for network, PID and IPC.
+    field(config, 66, "\x12\x02\x0a\x00"); return config;
+}
+struct Container { sandbox: u8[..128] = "", id: u8[..128] = "", name: u8[..63] = "", phase: i64 = 0, exit_code: i64 = -1, }
+// Local phases: 0 absent, 1 created, 2 running, 3 exited, 4 stopped.
+fn create_container(fd: i64, s: const State&, name: const u8[:], image: const u8[:], command: const u8[:][:], ms: i64, c: Container&) -> i64 {
+    if fd <= 0 { return 1; } defer net::close(fd);
+    if !s.ready || s.stopped || s.id.len == 0 || c.id.len != 0 || ms < 1 || ms > 60000 || name.len > 63 || !valid(name) || image.len == 0 || image.len > 512 || command.len > 64 { return 1; }
+    for ch in image { if ch <= 32 || ch >= 127 { return 1; } }
+    var m = str(""); field(m, 10, name); var spec = str(""); field(spec, 10, image);
+    var config = str(""); field(config, 10, m); field(config, 18, spec);
+    for i in command.len { let arg = command[i]; if (i == 0 && arg.len == 0) || arg.len > 4096 || contains(arg, 0) || config.len + arg.len > 12000 { return 1; } field(config, 26, arg); }
+    field(config, 90, str(name, ".log")); field(config, 122, "");
+    var req = str(""); field(req, 10, s.id); field(req, 18, config); field(req, 26, pod_config(s.pod));
+    var reply = str(""); let rc = exchange(fd, "CreateContainer", req, ms, reply); if rc != 0 { return rc; }
+    var id = str(""); if !payload(reply, id) || id.len > 128 || !valid(id) { return 3; }
+    c = Container { s.id, id, name, 1, -1 }; return 0;
+}
+fn observe_container(raw: const u8[:], c: Container&) -> i64 {
+    if c.id.len == 0 || c.phase < 1 || c.phase > 3 || raw.len > 65530 { return 1; }
+    var msg = str(""); if !payload(raw, msg) { return 3; }
+    var fs: sb_pb::Field[>..] = []; var pos = 0; if sb_pb::parse_message(msg, 0, fs, pos) != 0 { return 3; }
+    var id = false; var meta = false; var state = false; var code = false; var phase = 1; var exit_code = 0;
+    for f in fs {
+        if f.number == 1 { if id || f.wire != 2 || msg[f.payload..f.stop] != c.id[..] { return 3; } id = true; }
+        if f.number == 2 {
+            if meta || f.wire != 2 || !container_meta(msg[f.payload..f.stop], c.name) { return 3; } meta = true;
+        }
+        if f.number == 3 { if state || f.wire != 0 || f.bits > 2 { return 3; } state = true; phase = 1 + (f.bits as i64); }
+        if f.number == 7 { if code || f.wire != 0 || f.bits > 2147483647 { return 3; } code = true; exit_code = f.bits as i64; }
+    }
+    if !id || !meta || phase < c.phase || (phase != 3 && exit_code != 0) || (c.phase == 3 && c.exit_code != exit_code) { return 3; }
+    c.phase = phase; c.exit_code = if phase == 3 { exit_code } else { -1 }; return 0;
+}
+fn control(fd: i64, method: const u8[:], ms: i64, c: Container&) -> i64 {
+    if fd <= 0 { return 1; } defer net::close(fd);
+    if ms < 1 || ms > 60000 || c.id.len == 0 || c.phase < 1 || c.phase > 4 { return 1; }
+    let start = method == "StartContainer"; let query = method == "ContainerStatus"; let stop = method == "StopContainer"; let remove = method == "RemoveContainer";
+    if !(start || query || stop || remove) || (start && c.phase != 1) || (query && c.phase == 4) || (stop && c.phase > 2) || (remove && c.phase < 3) { return 1; }
+    var req = str(""); field(req, 10, c.id); var reply = str(""); let rc = exchange(fd, method, req, ms, reply); if rc != 0 { return rc; }
+    if query { return observe_container(reply, c); }
+    if reply.len != 0 { return 3; }
+    if start { c.phase = 2; } else if stop { c.phase = 4; } else { c = Container { .. }; } return 0;
+}
+
+fn container_meta(data: const u8[:], name: const u8[:]) -> bool {
+    var fs: sb_pb::Field[>..] = []; var pos = 0; if sb_pb::parse_message(data, 0, fs, pos) != 0 { return false; }
+    var seen = false; var attempt = false;
+    for f in fs {
+        if f.number == 1 { if seen || f.wire != 2 || data[f.payload..f.stop] != name { return false; } seen = true; }
+        if f.number == 2 { if attempt || f.wire != 0 || f.bits != 0 { return false; } attempt = true; }
+    }
+    return seen;
 }

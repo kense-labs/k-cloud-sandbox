@@ -21,5 +21,20 @@ fn main() {
         assert(find(req, str("/runtime.v1.RuntimeService/", methods[i])) >= 0);
         if i < 3 { assert(find(req, "/var/log/pods/n_p_u") >= 0 && find(req, "\x42\x04\x12\x02\x0a\x00") >= 0); } else { assert(find(req, "\x0a\x01s") >= 0); }
     }
-    assert(cloud_sandbox::sandbox_diagnostic(4) == "runtime refused"); print("E2E OK");
+    assert(cloud_sandbox::sandbox_diagnostic(4) == "runtime refused"); workload(l); print("E2E OK");
+}
+fn workload(l: i64) {
+    let s = cloud_sandbox::State { cloud_sandbox::Pod { "p", "u", "n", 0 }, "s", true, false }; var c = cloud_sandbox::Container { .. };
+    let methods = ["CreateContainer", "StartContainer", "StartContainer", "ContainerStatus", "ContainerStatus", "RemoveContainer"];
+    let expected = [0, 4, 0, 3, 0, 0]; let phase = [1, 1, 2, 2, 3, 0];
+    for i in 6 {
+        let fd = net::connect_tcp("127.0.0.1", net::local_port(l), 1000); let peer = net::accept(l, 1000); assert(fd > 0 && peer > 0 && net::set_timeout(peer, 1000, 1000)); defer net::close(peer);
+        response(peer, if i == 0 { "\x0a\x01x" } else if i == 4 { "\x0a\x0c\x0a\x01x\x12\x03\x0a\x01w\x18\x02\x38\x07" } else { "" }, i == 1);
+        let command = ["/app", "run"];
+        let rc = if i == 0 { cloud_sandbox::create_container(fd, s, "w", "local/app:1", command, 1000, c) } else { cloud_sandbox::control(fd, methods[i], 1000, c) };
+        assert(rc == expected[i] && c.phase == phase[i] && c.exit_code == (if i == 4 { 7 } else { -1 }));
+        var req = str(""); loop { let n = net::read(peer, req, 2048); assert(n >= 0); if n == 0 { break; } }
+        assert(find(req, str("/runtime.v1.RuntimeService/", methods[i])) >= 0);
+        if i == 0 { assert(find(req, "local/app:1") >= 0 && find(req, "w.log") >= 0 && find(req, "/app") >= 0); }
+    }
 }
